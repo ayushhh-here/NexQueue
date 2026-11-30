@@ -15,6 +15,8 @@ const connection = process.env.REDIS_URL
       maxRetriesPerRequest: null,
     };
 
+const WORKER_CONCURRENCY = Number(process.env.WORKER_CONCURRENCY) || 5;
+
 let transporterPromise = null;
 
 async function getTransporter() {
@@ -82,7 +84,7 @@ const mailWorker = new Worker(
     console.log(`${prefix} processing job ${job.id}`);
     return sendMail(from, to, subject, body, prefix);
   },
-  { connection }
+  { connection, concurrency: WORKER_CONCURRENCY }
 );
 
 mailWorker.on("completed", (job) => {
@@ -95,7 +97,7 @@ mailWorker.on("failed", (job, err) => {
   console.error(`[mail] job ${job?.id} failed (attempt ${attempts}/${maxAttempts}):`, err.message);
 });
 
-console.log("Mail server (mail-queue worker) started");
+console.log(`Mail server (mail-queue worker) started with concurrency=${WORKER_CONCURRENCY}`);
 
 // ---------------------------------------------------------------------------
 // Graceful shutdown so Redis connections/workers close cleanly.

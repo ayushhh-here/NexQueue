@@ -95,6 +95,7 @@ Fault isolation. If `mail-server` crashes because of a bad email template or a t
 | Live monitoring UI | Interactive web dashboard at `/admin/queues` powered by Bull Board to inspect and manage all three queues |
 | Admin security | Protected Bull Board dashboard and cleanup routes with HTTP Basic Authentication |
 | Queue pause & resume | Administrative controls to pause and resume worker processing during maintenance via Basic Auth |
+| Concurrency & backpressure | Multi-job worker concurrency (5 parallel jobs) and queue backlog limit protection (HTTP 503) during traffic spikes |
 | Graceful shutdown | Each service closes its BullMQ workers/queues cleanly on `SIGINT`/`SIGTERM` |
 
 ---
@@ -294,6 +295,9 @@ Three services communicating through a shared broker forces you to think about e
 
 **Microservice tradeoffs**
 Multiple `package.json` files, processes, and ports—the operational overhead of microservices is real.
+
+**Worker concurrency and backpressure protection**
+Without concurrency tuning, workers consume jobs sequentially one at a time. Enabling `concurrency: 5` allows workers to process multiple independent jobs concurrently during async I/O. Furthermore, adding queue backpressure protection (`MAX_QUEUE_BACKLOG`) ensures that if queue volume surges faster than workers can process, the producer returns `503 Service Unavailable` instead of allowing unbounded memory growth in Redis.
 
 ---
 

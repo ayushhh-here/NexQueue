@@ -7,6 +7,8 @@ const { ExpressAdapter } = require("@bull-board/express");
 
 const app = express();
 const PORT = process.env.PORT || 5001;
+const MAX_QUEUE_BACKLOG = Number(process.env.MAX_QUEUE_BACKLOG) || 100;
+const WORKER_CONCURRENCY = Number(process.env.WORKER_CONCURRENCY) || 5;
 
 const connection = process.env.REDIS_URL
   ? {
@@ -125,6 +127,20 @@ app.post("/order", async (req, res) => {
     `corr_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
 
   try {
+    // Backpressure protection: reject new orders if queue backlog exceeds limit
+    const waitingCount = await orderQueue.getWaitingCount();
+    if (waitingCount >= MAX_QUEUE_BACKLOG) {
+      console.warn(
+        `[user-service][${correlationId}] backpressure rejected order: waiting jobs (${waitingCount}) >= limit (${MAX_QUEUE_BACKLOG})`
+      );
+      return res.status(503).json({
+        error: "Queue overloaded",
+        message: "The system is currently experiencing high volume. Please retry shortly.",
+        waitingCount,
+        backlogLimit: MAX_QUEUE_BACKLOG,
+      });
+    }
+
     // Idempotency check: prevent duplicate job creation if key was already submitted
     if (idempotencyKey) {
       const existingJob = await orderQueue.getJob(idempotencyKey);
@@ -276,6 +292,7 @@ app.get("/stats", async (_req, res) => {
       failed: counts.failed || 0,
       delayed: counts.delayed || 0,
       paused: counts.paused || 0,
+      backlogLimit: MAX_QUEUE_BACKLOG,
       uptimeSeconds: Math.floor(process.uptime()),
     });
   } catch (error) {
@@ -374,7 +391,7 @@ const verificationWorker = new Worker(
     console.log(`${prefix} userId=${userId} valid=${isValidUser}`);
     return { isValidUser, user: isValidUser ? rest : null };
   },
-  { connection }
+  { connection, concurrency: WORKER_CONCURRENCY }
 );
 
 verificationWorker.on("failed", (job, err) => {

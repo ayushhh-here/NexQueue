@@ -15,6 +15,7 @@ const connection = process.env.REDIS_URL
     };
 
 const VERIFY_TIMEOUT_MS = Number(process.env.VERIFY_TIMEOUT_MS) || 10_000;
+const WORKER_CONCURRENCY = Number(process.env.WORKER_CONCURRENCY) || 5;
 
 // ---------------------------------------------------------------------------
 // order-server is a WORKER. It subscribes to "order-queue" and does the
@@ -104,7 +105,7 @@ const orderWorker = new Worker(
     console.log(`${prefix} ${orderId} confirmed, mail job ${mailJob.id} queued`);
     return { orderId, status: "confirmed", mailJobId: mailJob.id };
   },
-  { connection }
+  { connection, concurrency: WORKER_CONCURRENCY }
 );
 
 orderWorker.on("failed", (job, err) => {
@@ -113,7 +114,7 @@ orderWorker.on("failed", (job, err) => {
   console.error(`[order] job ${job?.id} failed (attempt ${attempts}/${maxAttempts}):`, err.message);
 });
 
-console.log("Order server (order-queue worker) started");
+console.log(`Order server (order-queue worker) started with concurrency=${WORKER_CONCURRENCY}`);
 
 // ---------------------------------------------------------------------------
 // Graceful shutdown so Redis connections/workers close cleanly.
