@@ -26,6 +26,13 @@ const verifyUserQueue = new Queue("user-verification-queue", { connection });
 const verificationQueueEvents = new QueueEvents("user-verification-queue", { connection });
 const mailQueue = new Queue("mail-queue", { connection });
 
+// ---------------------------------------------------------------------------
+// Dead Letter Queue: permanently failed order jobs land here after all retry
+// attempts are exhausted. This prevents silent job loss and gives the ops team
+// a dedicated queue to inspect, replay, or alert on.
+// ---------------------------------------------------------------------------
+const deadLetterQueue = new Queue("dead-letter-queue", { connection });
+
 const DEFAULT_JOB_OPTIONS = {
   attempts: 3,
   backoff: {
@@ -112,6 +119,26 @@ orderWorker.on("failed", (job, err) => {
   const attempts = job?.attemptsMade || 1;
   const maxAttempts = job?.opts?.attempts || 1;
   console.error(`[order] job ${job?.id} failed (attempt ${attempts}/${maxAttempts}):`, err.message);
+
+  // When all retry attempts are exhausted, move job to the dead letter queue
+  // so it is not silently dropped and can be inspected or replayed later.
+  if (attempts >= maxAttempts) {
+    deadLetterQueue
+      .add("Failed Order", {
+        originalQueue: "order-queue",
+        jobId: job?.id,
+        jobData: job?.data,
+        failedReason: err.message,
+        attemptsMade: attempts,
+        failedAt: new Date().toISOString(),
+      })
+      .then((dlqJob) => {
+        console.warn(`[order] job ${job?.id} permanently failed — moved to dead-letter-queue (dlq job ${dlqJob.id})`);
+      })
+      .catch((dlqErr) => {
+        console.error(`[order] failed to push job ${job?.id} to dead-letter-queue:`, dlqErr.message);
+      });
+  }
 });
 
 console.log(`Order server (order-queue worker) started with concurrency=${WORKER_CONCURRENCY}`);
@@ -125,6 +152,7 @@ async function shutdown() {
   await verificationQueueEvents.close();
   await verifyUserQueue.close();
   await mailQueue.close();
+  await deadLetterQueue.close();
   process.exit(0);
 }
 

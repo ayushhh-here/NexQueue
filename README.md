@@ -96,6 +96,7 @@ Fault isolation. If `mail-server` crashes because of a bad email template or a t
 | Admin security | Protected Bull Board dashboard and cleanup routes with HTTP Basic Authentication |
 | Queue pause & resume | Administrative controls to pause and resume worker processing during maintenance via Basic Auth |
 | Concurrency & backpressure | Multi-job worker concurrency (5 parallel jobs) and queue backlog limit protection (HTTP 503) during traffic spikes |
+| Dead letter queue | Permanently failed jobs (order + mail) are captured in a dedicated `dead-letter-queue` after all retries are exhausted, preventing silent job loss. Inspect via `GET /admin/dlq` |
 | Graceful shutdown | Each service closes its BullMQ workers/queues cleanly on `SIGINT`/`SIGTERM` |
 
 ---
@@ -277,6 +278,14 @@ Open the Bull Board live queue monitoring dashboard in your browser (login with 
 http://localhost:5001/admin/queues
 ```
 
+Inspect permanently failed jobs in the dead letter queue (requires admin credentials):
+
+```bash
+curl -u admin:nexqueue123 http://localhost:5001/admin/dlq
+```
+
+The DLQ preserves the original `jobData`, the queue it came from, the failure reason, and the timestamp — so failed jobs can be triaged, replayed, or alerted on without diving into Redis directly.
+
 ---
 
 ## What I Learned Building This
@@ -299,6 +308,9 @@ Multiple `package.json` files, processes, and ports—the operational overhead o
 **Worker concurrency and backpressure protection**
 Without concurrency tuning, workers consume jobs sequentially one at a time. Enabling `concurrency: 5` allows workers to process multiple independent jobs concurrently during async I/O. Furthermore, adding queue backpressure protection (`MAX_QUEUE_BACKLOG`) ensures that if queue volume surges faster than workers can process, the producer returns `503 Service Unavailable` instead of allowing unbounded memory growth in Redis.
 
+**Dead letter queues and silent failure**
+Without a DLQ, a job that exhausts all retries simply disappears into BullMQ's failed set — invisible unless you actively query it. A dead letter queue makes permanent failures explicit and observable: failed jobs land in a named queue that shows up in Bull Board, can be queried via API, and can trigger alerts. The key design decision is to record the original job data, the queue it came from, and the failure reason at the moment of permanent failure, so the DLQ entry is fully self-contained for triage or replay.
+
 ---
 
 ## Known Limitations
@@ -309,6 +321,7 @@ Being upfront about what this project doesn't do (yet), rather than overstating 
 - Order data is stored in an in-memory array in `order-server`, not a real database — restarting the process loses all order history.
 - The mock user "database" in `user-service` is a hardcoded array with a plaintext password field, purely for demoing the verification flow — it is not a real auth system.
 - ~~No monitoring/dashboard for queue state~~ **[SOLVED]**: Mounted live Bull Board UI at `/admin/queues` for real-time visual inspection and job management across all three queues.
+- ~~No handling for permanently failed jobs~~ **[SOLVED]**: A `dead-letter-queue` now captures all jobs that exhaust their retry attempts, with the original job data, failure reason, and timestamp preserved for triage via `GET /admin/dlq`.
 - No automated tests.
 
 ---
@@ -318,6 +331,7 @@ Being upfront about what this project doesn't do (yet), rather than overstating 
 - [x] Live monitoring dashboard using Bull Board UI (accessible at /admin/queues)
 - [x] Real email dispatch via Nodemailer (integrated with Ethereal test inbox and preview URLs)
 - [x] Configure retries/backoff on job creation (3 attempts + exponential backoff wired across all queues)
+- [x] Dead letter queue for permanently failed jobs (captured after all retries, inspectable via GET /admin/dlq)
 - [ ] Persist orders to a real database (Postgres/Mongo)
 - [ ] Kubernetes deployment with horizontal pod autoscaling
 - [ ] Prometheus metrics + Grafana dashboards

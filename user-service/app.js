@@ -61,6 +61,13 @@ const verificationQueue = new Queue("user-verification-queue", { connection });
 const mailQueue = new Queue("mail-queue", { connection });
 
 // ---------------------------------------------------------------------------
+// Dead Letter Queue: shared queue where order-server and mail-server push
+// jobs that exhausted all retry attempts. user-service exposes a read-only
+// admin API over it and shows it in the Bull Board dashboard.
+// ---------------------------------------------------------------------------
+const deadLetterQueue = new Queue("dead-letter-queue", { connection });
+
+// ---------------------------------------------------------------------------
 // HTTP Basic Authentication middleware for administrative endpoints
 // ---------------------------------------------------------------------------
 function basicAuth(req, res, next) {
@@ -98,6 +105,7 @@ createBullBoard({
     new BullMQAdapter(orderQueue),
     new BullMQAdapter(verificationQueue),
     new BullMQAdapter(mailQueue),
+    new BullMQAdapter(deadLetterQueue),
   ],
   serverAdapter,
 });
@@ -350,6 +358,39 @@ app.post("/admin/queue/resume", basicAuth, async (_req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Dead Letter Queue Admin: list jobs that permanently failed across all workers.
+// Protected by Basic Auth so only ops/admins can inspect sensitive failure data.
+// ---------------------------------------------------------------------------
+app.get("/admin/dlq", basicAuth, async (req, res) => {
+  try {
+    const limit = Math.min(Number(req.query.limit) || 50, 200);
+    const jobs = await deadLetterQueue.getJobs(["waiting", "completed", "failed"], 0, limit - 1);
+
+    const dlqJobs = await Promise.all(
+      jobs.map(async (job) => {
+        const state = await job.getState();
+        return {
+          dlqJobId: job.id,
+          state,
+          originalQueue: job.data?.originalQueue,
+          originalJobId: job.data?.jobId,
+          failedReason: job.data?.failedReason,
+          attemptsMade: job.data?.attemptsMade,
+          failedAt: job.data?.failedAt,
+          jobData: job.data?.jobData,
+        };
+      })
+    );
+
+    console.log(`[admin] DLQ inspected — ${dlqJobs.length} permanently failed jobs`);
+    return res.json({ count: dlqJobs.length, jobs: dlqJobs });
+  } catch (error) {
+    console.error("Failed to fetch DLQ jobs:", error);
+    return res.status(500).json({ message: "Could not retrieve dead letter queue jobs" });
+  }
+});
+
 app.get("/health", async (_req, res) => {
   try {
     const client = await orderQueue.client;
@@ -414,6 +455,7 @@ async function shutdown() {
   await orderQueue.close();
   await verificationQueue.close();
   await mailQueue.close();
+  await deadLetterQueue.close();
   server.close(() => process.exit(0));
 }
 

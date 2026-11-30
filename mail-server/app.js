@@ -1,5 +1,5 @@
 require("dotenv").config({ quiet: true });
-const { Worker } = require("bullmq");
+const { Queue, Worker } = require("bullmq");
 const nodemailer = require("nodemailer");
 
 const connection = process.env.REDIS_URL
@@ -16,6 +16,12 @@ const connection = process.env.REDIS_URL
     };
 
 const WORKER_CONCURRENCY = Number(process.env.WORKER_CONCURRENCY) || 5;
+
+// ---------------------------------------------------------------------------
+// Dead Letter Queue: permanently failed mail jobs land here after all retry
+// attempts are exhausted, so they can be inspected or replayed by the ops team.
+// ---------------------------------------------------------------------------
+const deadLetterQueue = new Queue("dead-letter-queue", { connection });
 
 let transporterPromise = null;
 
@@ -95,6 +101,25 @@ mailWorker.on("failed", (job, err) => {
   const attempts = job?.attemptsMade || 1;
   const maxAttempts = job?.opts?.attempts || 1;
   console.error(`[mail] job ${job?.id} failed (attempt ${attempts}/${maxAttempts}):`, err.message);
+
+  // When all retry attempts are exhausted, move job to the dead letter queue.
+  if (attempts >= maxAttempts) {
+    deadLetterQueue
+      .add("Failed Mail", {
+        originalQueue: "mail-queue",
+        jobId: job?.id,
+        jobData: job?.data,
+        failedReason: err.message,
+        attemptsMade: attempts,
+        failedAt: new Date().toISOString(),
+      })
+      .then((dlqJob) => {
+        console.warn(`[mail] job ${job?.id} permanently failed — moved to dead-letter-queue (dlq job ${dlqJob.id})`);
+      })
+      .catch((dlqErr) => {
+        console.error(`[mail] failed to push job ${job?.id} to dead-letter-queue:`, dlqErr.message);
+      });
+  }
 });
 
 console.log(`Mail server (mail-queue worker) started with concurrency=${WORKER_CONCURRENCY}`);
@@ -105,6 +130,7 @@ console.log(`Mail server (mail-queue worker) started with concurrency=${WORKER_C
 async function shutdown() {
   console.log("Shutting down mail-server...");
   await mailWorker.close();
+  await deadLetterQueue.close();
   process.exit(0);
 }
 
