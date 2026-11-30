@@ -265,9 +265,11 @@ app.delete("/order/job/:jobId", async (req, res) => {
 app.get("/stats", async (_req, res) => {
   try {
     const counts = await orderQueue.getJobCounts();
+    const isPaused = await orderQueue.isPaused();
 
     return res.json({
       queue: "order-queue",
+      isPaused,
       waiting: counts.waiting || 0,
       active: counts.active || 0,
       completed: counts.completed || 0,
@@ -306,6 +308,28 @@ app.post("/queue/clean", basicAuth, async (req, res) => {
   } catch (error) {
     console.error("Failed to clean queue:", error);
     return res.status(500).json({ message: "Could not clean queue" });
+  }
+});
+
+app.post("/admin/queue/pause", basicAuth, async (_req, res) => {
+  try {
+    await orderQueue.pause();
+    console.log("[admin] order-queue paused by administrator");
+    return res.json({ message: "Order queue paused successfully", isPaused: true });
+  } catch (error) {
+    console.error("Failed to pause queue:", error);
+    return res.status(500).json({ message: "Could not pause order queue" });
+  }
+});
+
+app.post("/admin/queue/resume", basicAuth, async (_req, res) => {
+  try {
+    await orderQueue.resume();
+    console.log("[admin] order-queue resumed by administrator");
+    return res.json({ message: "Order queue resumed successfully", isPaused: false });
+  } catch (error) {
+    console.error("Failed to resume queue:", error);
+    return res.status(500).json({ message: "Could not resume order queue" });
   }
 });
 

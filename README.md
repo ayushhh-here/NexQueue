@@ -94,6 +94,7 @@ Fault isolation. If `mail-server` crashes because of a bad email template or a t
 | Queue cleanup | Purge completed and failed jobs on-demand to free Redis memory via `POST /queue/clean` |
 | Live monitoring UI | Interactive web dashboard at `/admin/queues` powered by Bull Board to inspect and manage all three queues |
 | Admin security | Protected Bull Board dashboard and cleanup routes with HTTP Basic Authentication |
+| Queue pause & resume | Administrative controls to pause and resume worker processing during maintenance via Basic Auth |
 | Graceful shutdown | Each service closes its BullMQ workers/queues cleanly on `SIGINT`/`SIGTERM` |
 
 ---
@@ -257,6 +258,16 @@ Purge completed and failed jobs from Redis on demand (protected with admin crede
 
 ```bash
 curl -u admin:nexqueue123 -X POST http://localhost:5001/queue/clean
+```
+
+Pause and resume order processing during maintenance:
+
+```bash
+# Pause queue processing (incoming orders continue to buffer safely):
+curl -u admin:nexqueue123 -X POST http://localhost:5001/admin/queue/pause
+
+# Resume queue processing:
+curl -u admin:nexqueue123 -X POST http://localhost:5001/admin/queue/resume
 ```
 
 Open the Bull Board live queue monitoring dashboard in your browser (login with credentials `admin` / `nexqueue123` by default):
