@@ -112,9 +112,14 @@ createBullBoard({
 
 app.use("/admin/queues", basicAuth, serverAdapter.getRouter());
 
+function parseLimit(rawLimit, defaultLimit, maxLimit) {
+  const parsed = Math.floor(Number(rawLimit)) || defaultLimit;
+  return Math.max(1, Math.min(parsed, maxLimit));
+}
+
 app.post("/order", async (req, res) => {
   const { userId, productName, price, idempotencyKey: bodyIdempotencyKey } = req.body || {};
-  const idempotencyKey = req.headers["idempotency-key"] || bodyIdempotencyKey;
+  const rawIdempotencyKey = req.headers["idempotency-key"] ?? bodyIdempotencyKey;
 
   if (!userId || typeof userId !== "string" || !userId.trim()) {
     return res.status(400).json({ error: "userId is required and must be a non-empty string" });
@@ -128,6 +133,17 @@ app.post("/order", async (req, res) => {
     return res.status(400).json({ error: "price must be a positive number greater than 0" });
   }
 
+  let idempotencyKey = null;
+  if (rawIdempotencyKey !== undefined && rawIdempotencyKey !== "") {
+    if (typeof rawIdempotencyKey !== "string" || !rawIdempotencyKey.trim()) {
+      return res.status(400).json({ error: "idempotencyKey must be a non-empty string" });
+    }
+    idempotencyKey = rawIdempotencyKey.trim();
+    if (idempotencyKey.includes(":")) {
+      return res.status(400).json({ error: "idempotencyKey cannot contain ':'" });
+    }
+  }
+
   const cleanUserId = userId.trim();
   const cleanProductName = productName.trim();
   const correlationId =
@@ -135,6 +151,20 @@ app.post("/order", async (req, res) => {
     `corr_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
 
   try {
+    // Idempotency check runs before backpressure so duplicate retries still return 409 Conflict
+    if (idempotencyKey) {
+      const existingJob = await orderQueue.getJob(idempotencyKey);
+      if (existingJob) {
+        const state = await existingJob.getState();
+        return res.status(409).json({
+          message: "Duplicate order: an order with this idempotency key already exists",
+          orderId: existingJob.data?.orderId,
+          jobId: existingJob.id,
+          state,
+        });
+      }
+    }
+
     // Backpressure protection: reject new orders if queue backlog exceeds limit
     const waitingCount = await orderQueue.getWaitingCount();
     if (waitingCount >= MAX_QUEUE_BACKLOG) {
@@ -147,20 +177,6 @@ app.post("/order", async (req, res) => {
         waitingCount,
         backlogLimit: MAX_QUEUE_BACKLOG,
       });
-    }
-
-    // Idempotency check: prevent duplicate job creation if key was already submitted
-    if (idempotencyKey) {
-      const existingJob = await orderQueue.getJob(idempotencyKey);
-      if (existingJob) {
-        const state = await existingJob.getState();
-        return res.status(409).json({
-          message: "Duplicate order: an order with this idempotency key already exists",
-          orderId: existingJob.data?.orderId,
-          jobId: existingJob.id,
-          state,
-        });
-      }
     }
 
     const orderId = idempotencyKey ? `order_${idempotencyKey}` : `order_${Date.now()}`;
@@ -223,7 +239,7 @@ app.get("/order/job/:jobId", async (req, res) => {
 
 app.get("/orders", async (req, res) => {
   try {
-    const limit = Math.min(Number(req.query.limit) || 20, 100);
+    const limit = parseLimit(req.query.limit, 20, 100);
     const jobs = await orderQueue.getJobs(
       ["completed", "active", "waiting", "delayed", "failed"],
       0,
@@ -364,7 +380,7 @@ app.post("/admin/queue/resume", basicAuth, async (_req, res) => {
 // ---------------------------------------------------------------------------
 app.get("/admin/dlq", basicAuth, async (req, res) => {
   try {
-    const limit = Math.min(Number(req.query.limit) || 50, 200);
+    const limit = parseLimit(req.query.limit, 50, 200);
     const jobs = await deadLetterQueue.getJobs(["waiting", "completed", "failed"], 0, limit - 1);
 
     const dlqJobs = await Promise.all(
