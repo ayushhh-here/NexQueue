@@ -1,0 +1,33 @@
+name: NexQueue CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm ci --prefix user-service
+          npm ci --prefix order-server
+          npm ci --prefix mail-server
+
+      - name: Syntax check all services
+        run: |
+          node -c user-service/app.js
+          node -c order-server/app.js
+          node -c mail-server/app.js

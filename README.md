@@ -97,6 +97,7 @@ Fault isolation. If `mail-server` crashes because of a bad email template or a t
 | Queue pause & resume | Administrative controls to pause and resume worker processing during maintenance via Basic Auth |
 | Concurrency & backpressure | Multi-job worker concurrency (5 parallel jobs) and queue backlog limit protection (HTTP 503) during traffic spikes |
 | Dead letter queue | Permanently failed jobs (order + mail) are captured in a dedicated `dead-letter-queue` after all retries are exhausted, preventing silent job loss. Inspect via `GET /admin/dlq` |
+| CI/CD pipeline | GitHub Actions workflow verifying dependency installation and syntax checks across all microservices on every push |
 | Graceful shutdown | Each service closes its BullMQ workers/queues cleanly on `SIGINT`/`SIGTERM` |
 
 ---
@@ -336,7 +337,7 @@ Being upfront about what this project doesn't do (yet), rather than overstating 
 - [ ] Kubernetes deployment with horizontal pod autoscaling
 - [ ] Prometheus metrics + Grafana dashboards
 - [ ] WebSocket-based live job log streaming in the terminal
-- [ ] CI/CD pipeline with GitHub Actions
+- [x] CI/CD pipeline with GitHub Actions
 - [ ] Automated tests (unit + integration against a test Redis instance)
 
 ---
