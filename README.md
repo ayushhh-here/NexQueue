@@ -97,7 +97,8 @@ Fault isolation. If `mail-server` crashes because of a bad email template or a t
 | Queue pause & resume | Administrative controls to pause and resume worker processing during maintenance via Basic Auth |
 | Concurrency & backpressure | Multi-job worker concurrency (5 parallel jobs) and queue backlog limit protection (HTTP 503) during traffic spikes |
 | Dead letter queue | Permanently failed jobs (order + mail) are captured in a dedicated `dead-letter-queue` after all retries are exhausted, preventing silent job loss. Inspect via `GET /admin/dlq` |
-| CI/CD pipeline | GitHub Actions workflow verifying dependency installation and syntax checks across all microservices on every push |
+| CI/CD pipeline | GitHub Actions workflow verifying dependency installation, syntax checks, and automated tests on every push |
+| Automated tests | Unit and HTTP API integration test suite using Node's built-in `node:test` runner (`npm test`) |
 | Graceful shutdown | Each service closes its BullMQ workers/queues cleanly on `SIGINT`/`SIGTERM` |
 
 ---
@@ -323,7 +324,7 @@ Being upfront about what this project doesn't do (yet), rather than overstating 
 - The mock user "database" in `user-service` is a hardcoded array with a plaintext password field, purely for demoing the verification flow — it is not a real auth system.
 - ~~No monitoring/dashboard for queue state~~ **[SOLVED]**: Mounted live Bull Board UI at `/admin/queues` for real-time visual inspection and job management across all three queues.
 - ~~No handling for permanently failed jobs~~ **[SOLVED]**: A `dead-letter-queue` now captures all jobs that exhaust their retry attempts, with the original job data, failure reason, and timestamp preserved for triage via `GET /admin/dlq`.
-- No automated tests.
+- ~~No automated tests~~ **[SOLVED]**: Added unit and HTTP API integration tests using `node:test` (`npm test`) wired into GitHub Actions CI.
 
 ---
 
@@ -338,7 +339,7 @@ Being upfront about what this project doesn't do (yet), rather than overstating 
 - [ ] Prometheus metrics + Grafana dashboards
 - [ ] WebSocket-based live job log streaming in the terminal
 - [x] CI/CD pipeline with GitHub Actions
-- [ ] Automated tests (unit + integration against a test Redis instance)
+- [x] Automated tests (unit + API integration test suite via `npm test`)
 
 ---
 

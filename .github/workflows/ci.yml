@@ -31,3 +31,6 @@ jobs:
           node -c user-service/app.js
           node -c order-server/app.js
           node -c mail-server/app.js
+
+      - name: Run unit and API tests
+        run: npm test

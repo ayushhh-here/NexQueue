@@ -5,7 +5,6 @@ const { createBullBoard } = require("@bull-board/api");
 const { BullMQAdapter } = require("@bull-board/api/bullMQAdapter");
 const { ExpressAdapter } = require("@bull-board/express");
 
-const app = express();
 const PORT = process.env.PORT || 5001;
 const MAX_QUEUE_BACKLOG = Number(process.env.MAX_QUEUE_BACKLOG) || 100;
 const WORKER_CONCURRENCY = Number(process.env.WORKER_CONCURRENCY) || 5;
@@ -22,8 +21,6 @@ const connection = process.env.REDIS_URL
       ...(process.env.REDIS_PASSWORD ? { password: process.env.REDIS_PASSWORD } : {}),
       maxRetriesPerRequest: null,
     };
-
-app.use(express.json());
 
 // ---------------------------------------------------------------------------
 // Mock "database" of users. In a real system this would live in Postgres/Mongo
@@ -48,24 +45,6 @@ const DEFAULT_JOB_OPTIONS = {
   removeOnComplete: { count: 100 },
   removeOnFail: { count: 500 },
 };
-
-// ---------------------------------------------------------------------------
-// Producer: this is the public HTTP entrypoint of the system. It validates
-// the incoming request, then hands the work off to order-server by placing
-// a job on "order-queue". The HTTP response returns immediately — it does
-// NOT wait for the order to actually be verified/processed. That work
-// happens asynchronously in order-server.
-// ---------------------------------------------------------------------------
-const orderQueue = new Queue("order-queue", { connection });
-const verificationQueue = new Queue("user-verification-queue", { connection });
-const mailQueue = new Queue("mail-queue", { connection });
-
-// ---------------------------------------------------------------------------
-// Dead Letter Queue: shared queue where order-server and mail-server push
-// jobs that exhausted all retry attempts. user-service exposes a read-only
-// admin API over it and shows it in the Bull Board dashboard.
-// ---------------------------------------------------------------------------
-const deadLetterQueue = new Queue("dead-letter-queue", { connection });
 
 // ---------------------------------------------------------------------------
 // HTTP Basic Authentication middleware for administrative endpoints
@@ -94,28 +73,38 @@ function basicAuth(req, res, next) {
   return res.status(401).json({ message: "Invalid admin credentials" });
 }
 
-// ---------------------------------------------------------------------------
-// Bull Board: Live web UI for inspecting and managing all three queues
-// ---------------------------------------------------------------------------
-const serverAdapter = new ExpressAdapter();
-serverAdapter.setBasePath("/admin/queues");
-
-createBullBoard({
-  queues: [
-    new BullMQAdapter(orderQueue),
-    new BullMQAdapter(verificationQueue),
-    new BullMQAdapter(mailQueue),
-    new BullMQAdapter(deadLetterQueue),
-  ],
-  serverAdapter,
-});
-
-app.use("/admin/queues", basicAuth, serverAdapter.getRouter());
-
 function parseLimit(rawLimit, defaultLimit, maxLimit) {
   const parsed = Math.floor(Number(rawLimit)) || defaultLimit;
   return Math.max(1, Math.min(parsed, maxLimit));
 }
+
+function createApp({
+  orderQueue,
+  verificationQueue,
+  mailQueue,
+  deadLetterQueue,
+  mountBullBoard = true,
+  backlogLimit = MAX_QUEUE_BACKLOG,
+}) {
+  const app = express();
+  app.use(express.json());
+
+  if (mountBullBoard) {
+    const serverAdapter = new ExpressAdapter();
+    serverAdapter.setBasePath("/admin/queues");
+
+    createBullBoard({
+      queues: [
+        new BullMQAdapter(orderQueue),
+        new BullMQAdapter(verificationQueue),
+        new BullMQAdapter(mailQueue),
+        new BullMQAdapter(deadLetterQueue),
+      ],
+      serverAdapter,
+    });
+
+    app.use("/admin/queues", basicAuth, serverAdapter.getRouter());
+  }
 
 app.post("/order", async (req, res) => {
   const { userId, productName, price, idempotencyKey: bodyIdempotencyKey } = req.body || {};
@@ -167,15 +156,15 @@ app.post("/order", async (req, res) => {
 
     // Backpressure protection: reject new orders if queue backlog exceeds limit
     const waitingCount = await orderQueue.getWaitingCount();
-    if (waitingCount >= MAX_QUEUE_BACKLOG) {
+    if (waitingCount >= backlogLimit) {
       console.warn(
-        `[user-service][${correlationId}] backpressure rejected order: waiting jobs (${waitingCount}) >= limit (${MAX_QUEUE_BACKLOG})`
+        `[user-service][${correlationId}] backpressure rejected order: waiting jobs (${waitingCount}) >= limit (${backlogLimit})`
       );
       return res.status(503).json({
         error: "Queue overloaded",
         message: "The system is currently experiencing high volume. Please retry shortly.",
         waitingCount,
-        backlogLimit: MAX_QUEUE_BACKLOG,
+        backlogLimit,
       });
     }
 
@@ -316,7 +305,7 @@ app.get("/stats", async (_req, res) => {
       failed: counts.failed || 0,
       delayed: counts.delayed || 0,
       paused: counts.paused || 0,
-      backlogLimit: MAX_QUEUE_BACKLOG,
+      backlogLimit,
       uptimeSeconds: Math.floor(process.uptime()),
     });
   } catch (error) {
@@ -426,54 +415,79 @@ app.get("/health", async (_req, res) => {
   }
 });
 
-// ---------------------------------------------------------------------------
-// Consumer: user-service also runs the worker that answers "is this user
-// valid?" requests coming from order-server, since it is the service that
-// owns user data.
-// ---------------------------------------------------------------------------
-const verificationWorker = new Worker(
-  "user-verification-queue",
-  async (job) => {
-    const { userId, correlationId } = job.data;
-    const prefix = correlationId ? `[verification][${correlationId}]` : `[verification]`;
-    console.log(`${prefix} received job ${job.id} for userId=${userId}`);
-
-    const foundUser = userDb.find((item) => item.id === userId);
-    const isValidUser = Boolean(foundUser);
-
-    // Never leak the password back through the queue payload.
-    // eslint-disable-next-line no-unused-vars
-    const { password: _password, ...rest } = foundUser || {};
-
-    console.log(`${prefix} userId=${userId} valid=${isValidUser}`);
-    return { isValidUser, user: isValidUser ? rest : null };
-  },
-  { connection, concurrency: WORKER_CONCURRENCY }
-);
-
-verificationWorker.on("failed", (job, err) => {
-  const attempts = job?.attemptsMade || 1;
-  const maxAttempts = job?.opts?.attempts || 1;
-  console.error(`[verification] job ${job?.id} failed (attempt ${attempts}/${maxAttempts}):`, err.message);
-});
-
-const server = app.listen(PORT, () => {
-  console.log(`User service started on port ${PORT}`);
-  console.log(`Live Bull Board UI available at http://localhost:${PORT}/admin/queues`);
-});
-
-// ---------------------------------------------------------------------------
-// Graceful shutdown so Redis connections/workers close cleanly.
-// ---------------------------------------------------------------------------
-async function shutdown() {
-  console.log("Shutting down user-service...");
-  await verificationWorker.close();
-  await orderQueue.close();
-  await verificationQueue.close();
-  await mailQueue.close();
-  await deadLetterQueue.close();
-  server.close(() => process.exit(0));
+  return app;
 }
 
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
+// ---------------------------------------------------------------------------
+// Bootstrap queues, verification worker, and HTTP server only when run
+// directly (`node app.js`), so tests can import `createApp` without opening
+// Redis connections or binding ports.
+// ---------------------------------------------------------------------------
+function startService() {
+  const orderQueue = new Queue("order-queue", { connection });
+  const verificationQueue = new Queue("user-verification-queue", { connection });
+  const mailQueue = new Queue("mail-queue", { connection });
+  const deadLetterQueue = new Queue("dead-letter-queue", { connection });
+
+  const app = createApp({
+    orderQueue,
+    verificationQueue,
+    mailQueue,
+    deadLetterQueue,
+  });
+
+  const verificationWorker = new Worker(
+    "user-verification-queue",
+    async (job) => {
+      const { userId, correlationId } = job.data;
+      const prefix = correlationId ? `[verification][${correlationId}]` : `[verification]`;
+      console.log(`${prefix} received job ${job.id} for userId=${userId}`);
+
+      const foundUser = userDb.find((item) => item.id === userId);
+      const isValidUser = Boolean(foundUser);
+
+      // Never leak the password back through the queue payload.
+      // eslint-disable-next-line no-unused-vars
+      const { password: _password, ...rest } = foundUser || {};
+
+      console.log(`${prefix} userId=${userId} valid=${isValidUser}`);
+      return { isValidUser, user: isValidUser ? rest : null };
+    },
+    { connection, concurrency: WORKER_CONCURRENCY }
+  );
+
+  verificationWorker.on("failed", (job, err) => {
+    const attempts = job?.attemptsMade || 1;
+    const maxAttempts = job?.opts?.attempts || 1;
+    console.error(`[verification] job ${job?.id} failed (attempt ${attempts}/${maxAttempts}):`, err.message);
+  });
+
+  const server = app.listen(PORT, () => {
+    console.log(`User service started on port ${PORT}`);
+    console.log(`Live Bull Board UI available at http://localhost:${PORT}/admin/queues`);
+  });
+
+  async function shutdown() {
+    console.log("Shutting down user-service...");
+    await verificationWorker.close();
+    await orderQueue.close();
+    await verificationQueue.close();
+    await mailQueue.close();
+    await deadLetterQueue.close();
+    server.close(() => process.exit(0));
+  }
+
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+if (require.main === module) {
+  startService();
+}
+
+module.exports = {
+  createApp,
+  parseLimit,
+  basicAuth,
+  DEFAULT_JOB_OPTIONS,
+};
