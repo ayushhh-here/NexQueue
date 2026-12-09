@@ -6,6 +6,8 @@
 
 > **A production-inspired distributed job queue built with Node.js, Redis, and BullMQ**
 
+[![NexQueue CI](https://github.com/ayushhh-here/NexQueue/actions/workflows/ci.yml/badge.svg)](https://github.com/ayushhh-here/NexQueue/actions/workflows/ci.yml)
+
 <br/>
 
 </div>
@@ -40,6 +42,7 @@ This follows the same architectural pattern used in systems like Shopify's order
                       │  order-queue              │
                       │  user-verification-queue  │
                       │  mail-queue               │
+                      │  dead-letter-queue        │
                       └─────────┬────────┬────────┘
                                 │        │  consume jobs
                     ┌───────────┘        └──────────────┐
@@ -54,11 +57,24 @@ This follows the same architectural pattern used in systems like Shopify's order
 
 **Independent microservices. One Redis brain. Zero blocking on the main thread.**
 
+```mermaid
+flowchart LR
+    Client([HTTP Client]) -->|POST /order| US["user-service :5001<br/>(API + verification worker)"]
+    US -->|enqueue| OQ[(order-queue)]
+    OQ -->|consume| OS[order-server worker]
+    OS -->|request/reply| VQ[(user-verification-queue)]
+    VQ -->|verify user| US
+    OS -->|enqueue| MQ[(mail-queue)]
+    MQ -->|consume| MS[mail-server worker]
+    OS -.->|retries exhausted| DLQ[(dead-letter-queue)]
+    MS -.->|retries exhausted| DLQ
+```
+
 | Service | Port | Role |
 |---|---|---|
-| `user-service` | 5001 | HTTP entrypoint — accepts `POST /order`, validates input, enqueues jobs into `order-queue`. Also owns user data, so it runs the worker that answers "is this user valid?" requests on `user-verification-queue`. |
-| `order-server` | — (no HTTP) | Pure worker. Subscribes to `order-queue`, asks `user-service` to verify the user (via a queue-based request/reply on `user-verification-queue`), and on success enqueues a job onto `mail-queue`. |
-| `mail-server` | — (no HTTP) | Pure worker. Subscribes to `mail-queue`, dispatches (simulated) notification emails. |
+| `user-service` | 5001 | HTTP entrypoint — accepts `POST /order`, validates input, enforces backpressure & idempotency, and serves Bull Board + admin APIs. Also runs the worker that answers verification requests on `user-verification-queue`. |
+| `order-server` | — (no HTTP) | Pure worker. Subscribes to `order-queue`, asks `user-service` to verify the user (via queue-based request/reply on `user-verification-queue`), enqueues jobs onto `mail-queue`, and forwards permanently failed jobs to `dead-letter-queue`. |
+| `mail-server` | — (no HTTP) | Pure worker. Subscribes to `mail-queue`, dispatches emails via Nodemailer (Ethereal test inbox or custom SMTP), and forwards permanently failed jobs to `dead-letter-queue`. |
 
 > `order-server` does not expose an HTTP port — it is a background worker only, matching the "the HTTP response and the actual work are separate things" principle this project is built around.
 
@@ -71,7 +87,7 @@ A raw Redis list has no concept of retries, delayed execution, or worker coordin
 > **Reliability Note (SOLVED):** In initial versions, jobs had no retry policy. All queues are now configured with 3 automatic attempts and exponential backoff (`delay: 1000ms`, doubling on each attempt) to survive transient network or downstream microservice hiccups without dropping jobs.
 
 **Why three microservices instead of one app?**
-Fault isolation. If `mail-server` crashes because of a bad email template or a third-party API outage, `order-server` keeps processing orders completely unaffected. One service's failure does not cascade into the others which is just perfect.
+Fault isolation. If `mail-server` crashes because of a bad email template or a third-party API outage, `order-server` keeps processing orders completely unaffected. One service's failure does not cascade into the others.
 
 ---
 
@@ -92,7 +108,7 @@ Fault isolation. If `mail-server` crashes because of a bad email template or a t
 | Input validation | Strict field-by-field validation with descriptive error messages for `POST /order` |
 | Distributed tracing | Trace and correlate logs across all microservices using correlated `correlationId` |
 | Queue cleanup | Purge completed and failed jobs on-demand to free Redis memory via `POST /queue/clean` |
-| Live monitoring UI | Interactive web dashboard at `/admin/queues` powered by Bull Board to inspect and manage all three queues |
+| Live monitoring UI | Interactive web dashboard at `/admin/queues` powered by Bull Board to inspect and manage all four queues |
 | Admin security | Protected Bull Board dashboard and cleanup routes with HTTP Basic Authentication |
 | Queue pause & resume | Administrative controls to pause and resume worker processing during maintenance via Basic Auth |
 | Concurrency & backpressure | Multi-job worker concurrency (5 parallel jobs) and queue backlog limit protection (HTTP 503) during traffic spikes |
@@ -121,21 +137,29 @@ Fault isolation. If `mail-server` crashes because of a bad email template or a t
 ```
 NexQueue/
 │
+├── .github/workflows/
+│   └── ci.yml                  # GitHub Actions CI (install, syntax check, npm test)
+│
+├── assets/
+│   └── test-results.svg        # Automated test suite output preview
+│
 ├── user-service/               # HTTP entrypoint + verification worker
-│   ├── app.js                  # Express POST /order producer + BullMQ verification Worker
+│   ├── test/app.test.js        # Unit & HTTP API integration tests (node:test)
+│   ├── app.js                  # Express API + Bull Board + verification Worker
 │   ├── package.json
 │   └── .env.example
 │
-├── order-server/                # Order worker - consumes order-queue, calls verification, enqueues mail
-│   ├── app.js                  # BullMQ Worker + order business logic
+├── order-server/               # Order worker - consumes order-queue, calls verification, enqueues mail
+│   ├── app.js                  # BullMQ Worker + order business logic + DLQ forwarding
 │   ├── package.json
 │   └── .env.example
 │
 ├── mail-server/                # Mail worker - consumes and processes email jobs
-│   ├── app.js                  # BullMQ Worker + email dispatch logic
+│   ├── app.js                  # BullMQ Worker + Nodemailer dispatch + DLQ forwarding
 │   ├── package.json
 │   └── .env.example
 │
+├── package.json                # Root workspace scripts (install:all, dev, start, test)
 ├── .gitignore
 └── README.md
 ```
@@ -162,12 +186,10 @@ cd NexQueue
 docker run -d -p 6379:6379 redis
 ```
 
-### 3. Install dependencies for each service
+### 3. Install dependencies for all services
 
 ```bash
-cd user-service && npm install && cd ..
-cd order-server && npm install && cd ..
-cd mail-server && npm install && cd ..
+npm install && npm run install:all
 ```
 
 ### 4. Configure environment variables
@@ -181,6 +203,34 @@ cp mail-server/.env.example mail-server/.env
 ```
 
 The defaults (`127.0.0.1:6379`) work out of the box with the Redis container from step 2.
+
+| Variable | Default | Where | Purpose |
+|---|---|---|---|
+| `REDIS_HOST` / `REDIS_PORT` / `REDIS_URL` | `127.0.0.1:6379` | All services | Redis broker connection |
+| `PORT` | `5001` | `user-service` | HTTP API & Bull Board port |
+| `ADMIN_USER` / `ADMIN_PASSWORD` | `admin` / `nexqueue123` | `user-service` | Basic Auth for `/admin/*` & `/queue/clean` |
+| `MAX_QUEUE_BACKLOG` | `100` | `user-service` | Waiting-job threshold before returning `503` |
+| `WORKER_CONCURRENCY` | `5` | All services | Parallel jobs processed per worker |
+| `VERIFY_TIMEOUT_MS` | `10000` | `order-server` | Max wait for verification request/reply |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` | Ethereal fallback | `mail-server` | Optional real SMTP credentials |
+
+---
+
+## API Endpoints
+
+| Method & Path | Auth | Description |
+|---|---|---|
+| `POST /order` | Public | Validate & enqueue a new order (`202`), enforce idempotency (`409`), or reject on overload (`503`) |
+| `GET /orders` | Public | List recent orders and their execution states (`?limit=20`, clamped `1..100`) |
+| `GET /order/job/:jobId` | Public | Fetch live state, payload, result, or error for a specific job |
+| `DELETE /order/job/:jobId` | Public | Cancel a `waiting` or `delayed` order before processing starts |
+| `GET /stats` | Public | Real-time counts (`waiting`, `active`, `completed`, `failed`, `delayed`, `paused`), `isPaused`, and `backlogLimit` |
+| `GET /health` | Public | Live Redis `PING` check and process uptime (`200` / `503`) |
+| `POST /queue/clean` | Basic Auth | Purge completed and failed jobs from Redis (`grace`, `limit`) |
+| `POST /admin/queue/pause` | Basic Auth | Pause `order-queue` processing while continuing to buffer incoming orders |
+| `POST /admin/queue/resume` | Basic Auth | Resume `order-queue` processing |
+| `GET /admin/dlq` | Basic Auth | Inspect permanently failed jobs in `dead-letter-queue` (`?limit=50`, clamped `1..200`) |
+| `GET /admin/queues` | Basic Auth | Bull Board live web dashboard across all 4 queues |
 
 ---
 
@@ -290,6 +340,18 @@ The DLQ preserves the original `jobData`, the queue it came from, the failure re
 
 ---
 
+## Running Tests
+
+Run the unit and HTTP API integration test suite (uses Node's built-in `node:test` runner — no external Redis required):
+
+```bash
+npm test
+```
+
+![NexQueue Automated Test Suite](assets/test-results.svg)
+
+---
+
 ## What I Learned Building This
 
 **Async task decoupling**
@@ -322,7 +384,7 @@ Being upfront about what this project doesn't do (yet), rather than overstating 
 - ~~No retries/backoff configured on jobs~~ **[SOLVED]**: Jobs now configure 3 attempts with exponential backoff (`delay: 1000ms`, `type: 'exponential'`) and automated Redis cleanup (`removeOnComplete: 100`, `removeOnFail: 500`), addressing the earlier single-attempt limitation.
 - Order data is stored in an in-memory array in `order-server`, not a real database — restarting the process loses all order history.
 - The mock user "database" in `user-service` is a hardcoded array with a plaintext password field, purely for demoing the verification flow — it is not a real auth system.
-- ~~No monitoring/dashboard for queue state~~ **[SOLVED]**: Mounted live Bull Board UI at `/admin/queues` for real-time visual inspection and job management across all three queues.
+- ~~No monitoring/dashboard for queue state~~ **[SOLVED]**: Mounted live Bull Board UI at `/admin/queues` for real-time visual inspection and job management across all four queues (`order-queue`, `user-verification-queue`, `mail-queue`, and `dead-letter-queue`).
 - ~~No handling for permanently failed jobs~~ **[SOLVED]**: A `dead-letter-queue` now captures all jobs that exhaust their retry attempts, with the original job data, failure reason, and timestamp preserved for triage via `GET /admin/dlq`.
 - ~~No automated tests~~ **[SOLVED]**: Added unit and HTTP API integration tests using `node:test` (`npm test`) wired into GitHub Actions CI.
 
