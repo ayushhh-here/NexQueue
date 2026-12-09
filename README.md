@@ -141,6 +141,7 @@ NexQueue/
 │   └── ci.yml                  # GitHub Actions CI (install, syntax check, npm test)
 │
 ├── assets/
+│   ├── bull-board.png          # Live Bull Board monitoring dashboard screenshot
 │   └── test-results.svg        # Automated test suite output preview
 │
 ├── user-service/               # HTTP entrypoint + verification worker
@@ -329,6 +330,8 @@ Open the Bull Board live queue monitoring dashboard in your browser (login with 
 ```
 http://localhost:5001/admin/queues
 ```
+
+![Bull Board Live Queue Dashboard](assets/bull-board.png)
 
 Inspect permanently failed jobs in the dead letter queue (requires admin credentials):
 
